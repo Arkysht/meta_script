@@ -193,6 +193,22 @@ python meta_ads_to_sheets.py 07 --dry-run
 
 Обидва монтують теку `/opt/meta_ads_bots/meta_script_data/data` → `/app/data`, де лежить `accounts.json`. Перед першим запуском створіть її: `mkdir -p /opt/meta_ads_bots/meta_script_data/data`.
 
+### Оновлення на сервері
+
+```bash
+cd /path/to/meta_script && ./deploy/deploy.sh
+```
+
+Скрипт робить `git pull`, перезбирає образ, видаляє старі контейнери, створює `meta_script_bot_1` (вивантаження) і запускає `meta_script_tg_bot` (бот).
+
+Розклад у crontab (`crontab -e`), щодня о 08:00:
+
+```
+0 8 * * * docker start -a meta_script_bot_1
+```
+
+Логи: `docker logs meta_script_bot_1` (вивантаження), `docker logs -f meta_script_tg_bot` (бот).
+
 `config.py`, JSON-ключі, `data/` та службові скрипти не копіюються в образ (див. `.dockerignore`), лише монтуються томами.
 
 ## Безпека
