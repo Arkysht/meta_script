@@ -43,6 +43,8 @@ import argparse
 import calendar
 import datetime
 import logging
+import re
+import sys
 import time
 from typing import Any
 
@@ -596,6 +598,49 @@ def run_daily_refresh() -> None:
 
     logger.info("Готово. Обновлено %d последних дн(я/ей) для %d кабинетов.", REFRESH_WINDOW_DAYS, len(ACCOUNTS))
 
+MONTH_PATTERNS = (
+    re.compile(r"^(?P<month>\d{1,2})$"),                        # 07 / 7
+    re.compile(r"^(?P<month>\d{1,2})\.(?P<year>\d{4})$"),       # 07.2026
+    re.compile(r"^(?P<year>\d{4})-(?P<month>\d{1,2})$"),        # 2026-07
+)
+ACCOUNT_PATTERN = re.compile(r"^(act_)?\d{6,}$")
+
+
+def parse_month(month_param: str) -> tuple[int, int]:
+    """
+    Разбирает месяц в форматах 07, 7, 07.2026, 2026-07 -> (year, month).
+    Бросает ValueError с понятным текстом, если формат неверный, месяц вне 1..12
+    или месяц ещё не наступил.
+    """
+    today = datetime.date.today()
+    month_str = str(month_param).strip()
+
+    match = next((m for p in MONTH_PATTERNS if (m := p.match(month_str))), None)
+    if not match:
+        raise ValueError(f"неверный формат месяца '{month_param}' (ожидается 07, 7, 07.2026 или 2026-07)")
+
+    month = int(match.group("month"))
+    if not 1 <= month <= 12:
+        raise ValueError(f"месяц должен быть от 1 до 12, получено '{month_param}'")
+
+    if match.groupdict().get("year"):
+        year = int(match.group("year"))
+    else:
+        # Если указанный месяц больше текущего, считаем, что речь про прошлый год
+        year = today.year - 1 if month > today.month else today.year
+
+    if (year, month) > (today.year, today.month):
+        raise ValueError(f"месяц {month:02d}.{year} ещё не наступил")
+
+    return year, month
+
+
+def normalize_account_id(account_id: str) -> str:
+    """'123456' / 'act_123456' -> 'act_123456'."""
+    clean = str(account_id).strip()
+    return clean if clean.startswith("act_") else f"act_{clean}"
+
+
 def get_month_date_range(month_param: str | None = None) -> tuple[datetime.date, datetime.date]:
     """
     Возвращает (start_date, end_date) для указанного месяца.
@@ -611,20 +656,7 @@ def get_month_date_range(month_param: str | None = None) -> tuple[datetime.date,
         end_date = yesterday
         return start_date, end_date
 
-    month_str = str(month_param).strip()
-    year = today.year
-
-    if "." in month_str:      # Формат "07.2026"
-        m_part, y_part = month_str.split(".")
-        month, year = int(m_part), int(y_part)
-    elif "-" in month_str:    # Формат "2026-07"
-        y_part, m_part = month_str.split("-")
-        year, month = int(y_part), int(m_part)
-    else:                     # Формат "07" или "7"
-        month = int(month_str)
-        # Если указанный месяц больше текущего, считаем, что речь про прошлый год
-        if month > today.month:
-            year = today.year - 1
+    year, month = parse_month(month_param)
 
     # Если месяц совпадает с текущим
     if month == today.month and year == today.year:
@@ -653,7 +685,8 @@ def run_backfill_month(month_param: str | None = None, account_id_param: str | N
     для указанного кабинета (по умолчанию — для всех).
 
     Запуск: python meta_ads_to_sheets.py --backfill-month
-            python meta_ads_to_sheets.py --backfill-month --07 --act_id
+            python meta_ads_to_sheets.py 07 act_123456
+            python meta_ads_to_sheets.py --month 07.2026 --account 123456 --dry-run
     """
     FacebookAdsApi.init(FB_APP_ID, FB_APP_SECRET, FB_ACCESS_TOKEN)
     gclient = get_gclient()
@@ -663,13 +696,8 @@ def run_backfill_month(month_param: str | None = None, account_id_param: str | N
     # 1. Фильтрация кабинетов (если передан account_id_param)
     target_accounts = ACCOUNTS
     if account_id_param:
-        clean_id = str(account_id_param).strip()
-        target_accounts = [
-            acc for acc in ACCOUNTS
-            if acc["fb_account_id"] == clean_id 
-            or acc["fb_account_id"] == f"act_{clean_id}"
-            or acc["fb_account_id"].replace("act_", "") == clean_id
-        ]
+        wanted = normalize_account_id(account_id_param)
+        target_accounts = [acc for acc in ACCOUNTS if normalize_account_id(acc["fb_account_id"]) == wanted]
 
         if not target_accounts:
             logger.error("Кабинет с ID '%s' не найден в accounts_config.py!", account_id_param)
@@ -736,28 +764,130 @@ def run_backfill_month(month_param: str | None = None, account_id_param: str | N
     logger.info("Backfill завершён для %d кабинетов.", len(target_accounts))
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Выгрузка данных Meta Ads в Google Sheets")
+def _argparse_month(value: str) -> str:
+    try:
+        parse_month(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+    return value
+
+
+def _argparse_account(value: str) -> str:
+    if not ACCOUNT_PATTERN.match(value.strip()):
+        raise argparse.ArgumentTypeError(f"неверный ID кабинета '{value}' (ожидается act_123456 или 123456)")
+    return value.strip()
+
+
+def _normalize_short_flags(argv: list[str]) -> list[str]:
+    """
+    Поддержка коротких форм '--07' и '--act_123456': превращаем их в
+    позиционные аргументы. Всё остальное оставляем argparse как есть.
+    """
+    result = []
+    for arg in argv:
+        bare = arg.lstrip("-")
+        if arg.startswith("-") and (re.fullmatch(r"\d{1,2}", bare) or ACCOUNT_PATTERN.match(bare)):
+            result.append(bare)
+        else:
+            result.append(arg)
+    return result
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Выгрузка данных Meta Ads в Google Sheets",
+        epilog=(
+            "Примеры:\n"
+            "  %(prog)s                          ежедневное обновление\n"
+            "  %(prog)s --backfill-month         дозаполнить текущий месяц, все кабинеты\n"
+            "  %(prog)s 07                       дозаполнить июль, все кабинеты\n"
+            "  %(prog)s 07 act_123456            дозаполнить июль, один кабинет\n"
+            "  %(prog)s -m 07.2026 -a 123456 --dry-run   показать план и выйти"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--backfill-month", action="store_true", help="Запустить режим бэкфилла")
-    parser.add_argument("--month", "-m", type=str, default=None, help="Месяц (например: 07, 7, 07.2026)")
-    parser.add_argument("--account", "--account-id", "-a", type=str, default=None, help="ID кабинета (например: act_12345 или 12345)")
+    parser.add_argument("--month", "-m", type=_argparse_month, default=None, help="Месяц: 07, 7, 07.2026 или 2026-07")
+    parser.add_argument("--account", "--account-id", "-a", type=_argparse_account, default=None,
+                        help="ID кабинета: act_123456 или 123456")
+    parser.add_argument("--dry-run", action="store_true", help="Только показать, что будет сделано, без запросов к API")
+    parser.add_argument("positional", nargs="*", metavar="МЕСЯЦ|КАБИНЕТ",
+                        help="Короткая форма: месяц и/или ID кабинета в любом порядке")
+    return parser
 
-    args, unknown = parser.parse_known_args()
 
-    month_param = args.month
-    account_id_param = args.account
+def parse_cli_args(argv: list[str]) -> argparse.Namespace:
+    parser = build_arg_parser()
+    args = parser.parse_args(_normalize_short_flags(argv))
 
-    # Гибкий разбор дополнительных флагов (например, если передали --07 или act_12345 без ключей)
-    for arg in unknown:
-        clean_arg = arg.lstrip("-")
-        if clean_arg.isdigit() and len(clean_arg) in (1, 2):
-            month_param = clean_arg
-        elif clean_arg.startswith("act_") or (clean_arg.isdigit() and len(clean_arg) > 5):
-            account_id_param = clean_arg
-    
-    # Если вызван --backfill-month ИЛИ переданы месяц/аккаунт — запускаем бэкфилл
-    if args.backfill_month or month_param or account_id_param:
-        run_backfill_month(month_param=month_param, account_id_param=account_id_param)
+    # Раскладываем позиционные аргументы по месяцу/кабинету строго по формату
+    for value in args.positional:
+        if ACCOUNT_PATTERN.match(value):
+            if args.account:
+                parser.error(f"кабинет указан дважды: '{args.account}' и '{value}'")
+            args.account = value
+        elif any(p.match(value) for p in MONTH_PATTERNS):
+            if args.month:
+                parser.error(f"месяц указан дважды: '{args.month}' и '{value}'")
+            try:
+                parse_month(value)
+            except ValueError as e:
+                parser.error(str(e))
+            args.month = value
+        else:
+            parser.error(f"непонятный аргумент '{value}' — это не месяц и не ID кабинета")
+
+    if args.account:
+        wanted = normalize_account_id(args.account)
+        known = [normalize_account_id(acc["fb_account_id"]) for acc in ACCOUNTS]
+        if wanted not in known:
+            parser.error(
+                f"кабинет '{args.account}' не найден в accounts_config.py. Доступные: " + ", ".join(known)
+            )
+
+    # Месяц или кабинет без явного --backfill-month тоже означает бэкфилл
+    args.backfill = bool(args.backfill_month or args.month or args.account)
+
+    if args.backfill:
+        start_date, end_date = get_month_date_range(args.month)
+        if end_date < start_date:
+            parser.error("в текущем месяце ещё нет завершённых дней (сегодня 1-е число) — укажите прошлый месяц")
+
+    return args
+
+
+def describe_plan(args: argparse.Namespace) -> str:
+    if args.backfill:
+        start_date, end_date = get_month_date_range(args.month)
+        if args.account:
+            wanted = normalize_account_id(args.account)
+            accounts = [a for a in ACCOUNTS if normalize_account_id(a["fb_account_id"]) == wanted]
+        else:
+            accounts = ACCOUNTS
+        names = ", ".join(f"{a['name']} ({a['fb_account_id']})" for a in accounts)
+        return (
+            f"Режим: backfill (только пустые дни) | период {start_date:%d.%m.%Y}–{end_date:%d.%m.%Y} "
+            f"| кабинеты: {names}"
+        )
+
+    yesterday = datetime.date.today() - datetime.timedelta(days=1)
+    first = yesterday - datetime.timedelta(days=REFRESH_WINDOW_DAYS - 1)
+    return (
+        f"Режим: ежедневное обновление | период {first:%d.%m.%Y}–{yesterday:%d.%m.%Y} "
+        f"| кабинетов: {len(ACCOUNTS)}"
+    )
+
+
+def main(argv: list[str] | None = None):
+    args = parse_cli_args(sys.argv[1:] if argv is None else argv)
+
+    logger.info(describe_plan(args))
+    if args.dry_run:
+        logger.info("--dry-run: ничего не выполняю.")
+        return
+
+    if args.backfill:
+        run_backfill_month(month_param=args.month, account_id_param=args.account)
     else:
         run_daily_refresh()
 
