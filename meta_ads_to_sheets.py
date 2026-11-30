@@ -19,7 +19,7 @@
         заполняет ВЕСЬ текущий месяц с 1-го числа по вчерашний день включительно..
 
 Логика по месяцам:
-- Каждому кабинету соответствует своя Google-таблица (см. accounts_config.py).
+- Каждому кабинету соответствует своя Google-таблица (см. data/accounts.json, редактируется через tg_bot.py).
 - Внутри таблицы данные лежат на листе с именем "MM.YYYY" (например "07.2026").
   Строка для конкретного дня месяца фиксирована: день 15 -> строка (header_row + 15).
 - Если наступил новый месяц и листа для него ещё нет — скрипт дублирует лист
@@ -28,7 +28,7 @@
   сам заполняет (column_map). Остальные колонки (ваши формулы) не трогаются.
 
 Один рекламный аккаунт может обслуживать НЕСКОЛЬКО услуг сразу (например,
-разные направления бизнеса на одном кабинете) — тогда в accounts_config.py
+разные направления бизнеса на одном кабинете) — тогда в списке кабинетов
 у такого кабинета вместо одного spreadsheet_id указывается список "services",
 каждая со своими ключевыми словами (ищутся в названии кампании без учёта
 регистра) и своей таблицей. Meta запрашивается ОДИН РАЗ на кабинет за день,
@@ -54,7 +54,11 @@ from facebook_business.api import FacebookAdsApi
 from google.oauth2.service_account import Credentials
 
 import config
-from accounts_config import ACCOUNTS
+from accounts_store import load_accounts
+
+# Список кабинетов: data/accounts.json (редактируется из Telegram-бота),
+# либо старый accounts_config.py, если JSON ещё не создан.
+ACCOUNTS = load_accounts()
 
 # ============================ ОБЩИЕ НАСТРОЙКИ ============================
 
@@ -700,7 +704,7 @@ def run_backfill_month(month_param: str | None = None, account_id_param: str | N
         target_accounts = [acc for acc in ACCOUNTS if normalize_account_id(acc["fb_account_id"]) == wanted]
 
         if not target_accounts:
-            logger.error("Кабинет с ID '%s' не найден в accounts_config.py!", account_id_param)
+            logger.error("Кабинет с ID '%s' не найден в списке кабинетов!", account_id_param)
             return
 
     # 2. Формируем список дат для заполнения
@@ -842,7 +846,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
         known = [normalize_account_id(acc["fb_account_id"]) for acc in ACCOUNTS]
         if wanted not in known:
             parser.error(
-                f"кабинет '{args.account}' не найден в accounts_config.py. Доступные: " + ", ".join(known)
+                f"кабинет '{args.account}' не найден в списке кабинетов. Доступные: " + ", ".join(known)
             )
 
     # Месяц или кабинет без явного --backfill-month тоже означает бэкфилл

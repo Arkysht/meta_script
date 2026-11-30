@@ -1,0 +1,16 @@
+# Секреты и локальные данные монтируются в контейнер томами, в образ не копируются
+config.py
+accounts_config.py
+*.json
+data/
+files/
+debug/
+inspect_actions.py
+run_daemon.py
+venv/
+.venv/
+__pycache__/
+.ruff_cache/
+.git/
+.DS_Store
+*.code-workspace

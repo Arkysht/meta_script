@@ -13,3 +13,4 @@ accounts_config.py
 venv/
 .venv/
 .vscode/
+/data

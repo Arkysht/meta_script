@@ -1,14 +1,32 @@
-version: '3.8'
-
 services:
+  # Ежедневная выгрузка: отрабатывает и завершается, запускается по cron на сервере
   my_script:
     build: .
     container_name: meta_script_bot_1
     network_mode: "bridge"
+    environment:
+      - ACCOUNTS_FILE=/app/data/accounts.json
     volumes:
       - /opt/meta_ads_bots/meta_script_data/config.py:/app/config.py
       - /opt/meta_ads_bots/meta_script_data/accounts_config.py:/app/accounts_config.py
       - /opt/meta_ads_bots/meta_script_data/meta-script-503423-b7a61ba24895.json:/app/meta-script-503423-b7a61ba24895.json
-    # Важно: restart ставим "no", чтобы он не крутился 24/7, 
+      # Список кабинетов, который редактирует Telegram-бот (общий с сервисом tg_bot)
+      - /opt/meta_ads_bots/meta_script_data/data:/app/data
+    # Важно: restart ставим "no", чтобы он не крутился 24/7,
     # а завершался после выполнения своей задачи
     restart: "no"
+
+  # Telegram-бот для управления кабинетами: работает постоянно
+  tg_bot:
+    build: .
+    container_name: meta_script_tg_bot
+    network_mode: "bridge"
+    command: ["python", "tg_bot.py"]
+    environment:
+      - ACCOUNTS_FILE=/app/data/accounts.json
+    volumes:
+      - /opt/meta_ads_bots/meta_script_data/config.py:/app/config.py
+      - /opt/meta_ads_bots/meta_script_data/accounts_config.py:/app/accounts_config.py
+      - /opt/meta_ads_bots/meta_script_data/meta-script-503423-b7a61ba24895.json:/app/meta-script-503423-b7a61ba24895.json
+      - /opt/meta_ads_bots/meta_script_data/data:/app/data
+    restart: unless-stopped
